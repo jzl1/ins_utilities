@@ -2,14 +2,22 @@
 #
 # Requires the local hl2sdk-episode1 tree and a 32-bit-capable g++ toolchain.
 CC := g++
-SDK := ../../../hl2sdk-episode1/hl2sdk-episode1
+SDK ?= ../../../hl2sdk-episode1/hl2sdk-episode1
 SRC := ../source/src
 BUILD := build
 OUT := ../ins_utilities_i486.so
 
-BUILD_TIME ?= $(shell date -u '+%b %d %Y %H:%M:%S')
+BUILD_TIME ?= $(shell LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+VERSION_NUM ?=
+VERSION_SUFFIX ?=
 ARCH := -m32 -mtune=i686 -march=pentium3 -mmmx -O2
-DEFS := -D_LINUX -DARCH=i486 -DNDEBUG -DBUILD_TIMESTAMP="\"${BUILD_TIME}\""
+DEFS := -D_LINUX -DARCH=i486 -DNDEBUG -DBUILD_TIMESTAMP="\"$(BUILD_TIME)\""
+ifneq ($(strip $(VERSION_NUM)),)
+DEFS += -DINSUTIL_VERSION_NUM="\"$(VERSION_NUM)\""
+endif
+ifneq ($(strip $(VERSION_SUFFIX)),)
+DEFS += -DINSUTIL_VERSION_SUFFIX="\"$(VERSION_SUFFIX)\""
+endif
 DEFS += -Dstricmp=strcasecmp -D_stricmp=strcasecmp -D_strnicmp=strncasecmp -Dstrnicmp=strncasecmp
 DEFS += -Dstrcmpi=strcasecmp -D_vsnprintf=vsnprintf -D_snprintf=snprintf
 DEFS += -D_strdup=strdup -D_alloca=alloca

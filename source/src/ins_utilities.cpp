@@ -24,11 +24,16 @@
 #include "variant_t.h"
 #include "engine/IEngineTrace.h"
 
+#ifndef INSUTIL_VERSION_NUM
 #define INSUTIL_VERSION_NUM "0.5.12"
+#endif
+#ifndef INSUTIL_VERSION_SUFFIX
+#define INSUTIL_VERSION_SUFFIX ""
+#endif
 #ifdef BUILD_TIMESTAMP
-#define INSUTIL_VERSION "0.5.12 (" BUILD_TIMESTAMP ")"
+#define INSUTIL_VERSION INSUTIL_VERSION_NUM INSUTIL_VERSION_SUFFIX " (" BUILD_TIMESTAMP ")"
 #else
-#define INSUTIL_VERSION "0.5.12 (" __DATE__ " " __TIME__ ")"
+#define INSUTIL_VERSION INSUTIL_VERSION_NUM INSUTIL_VERSION_SUFFIX " (" __DATE__ " " __TIME__ ")"
 #endif
 
 #ifdef _LINUX

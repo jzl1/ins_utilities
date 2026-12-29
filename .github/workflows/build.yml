@@ -1,36 +1,149 @@
 name: Build InsUtilities
 
 on:
+  schedule:
+    # Run daily at 00:00 UTC; check-changes gates compilation on new code/build commits.
+    - cron: '0 0 * * *'
+
   workflow_dispatch:
     inputs:
-      create_release:
-        description: 'Create GitHub Release with artifacts'
+      release_mode:
+        description: 'Release publishing mode'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - nightly
+          - versioned
+      release_tag:
+        description: 'Versioned release tag (e.g. v0.5.12, used when release_mode=versioned)'
+        required: false
+        default: 'v0.5.12'
+        type: string
+      is_prerelease:
+        description: 'Mark versioned release as Pre-release (used when release_mode=versioned)'
         required: false
         default: false
         type: boolean
-      release_tag:
-        description: 'Release Tag (e.g. v0.5.12, required if creating release)'
+      release_notes:
+        description: 'Optional custom release notes override for versioned releases (leave blank to auto-generate from commits)'
         required: false
-        default: 'v0.5.12'
+        default: ''
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-ins-utilities
+  cancel-in-progress: false
+
 jobs:
   # ============================================================================
-  # 1. Build Windows (x86) -> .zip
+  # 1. Gate Scheduled Builds on New Code / Build Script Commits Since `nightly`
+  # ============================================================================
+  check-changes:
+    name: Check for New Commits
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.gate.outputs.should_build }}
+      release_mode: ${{ steps.gate.outputs.release_mode }}
+      prev_nightly_sha: ${{ steps.gate.outputs.prev_nightly_sha }}
+      build_time: ${{ steps.gate.outputs.build_time }}
+      base_version: ${{ steps.gate.outputs.base_version }}
+      version_suffix: ${{ steps.gate.outputs.version_suffix }}
+
+    steps:
+      - name: Checkout Repository (Full History & Tags)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Evaluate Build Gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          BUILD_TIME=$(LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+          PREV_NIGHTLY=$(git rev-parse --verify "refs/tags/nightly^{commit}" 2>/dev/null || true)
+          echo "prev_nightly_sha=${PREV_NIGHTLY}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+
+          SHOULD_BUILD="false"
+          MODE="none"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHOULD_BUILD="true"
+            MODE="${INPUT_RELEASE_MODE:-none}"
+            echo "Manual dispatch triggered (release_mode=${MODE})."
+          elif [ -z "$PREV_NIGHTLY" ]; then
+            echo "No existing 'nightly' tag found — scheduling initial nightly build."
+            SHOULD_BUILD="true"
+            MODE="nightly"
+          elif [ "$PREV_NIGHTLY" = "$HEAD_SHA" ]; then
+            echo "HEAD (${HEAD_SHA:0:7}) matches existing 'nightly' tag — skipping compile."
+          elif git diff --quiet "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat ins_utilities.vdf; then
+            echo "No changes in source/, linux/, compile_msvc.bat, or ins_utilities.vdf since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}) — skipping compile."
+          else
+            echo "Detected code/build changes since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}):"
+            git diff --stat "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat ins_utilities.vdf
+            SHOULD_BUILD="true"
+            MODE="nightly"
+          fi
+
+          if [ "$MODE" = "versioned" ]; then
+            if [ -z "$INPUT_RELEASE_TAG" ] || [ "$INPUT_RELEASE_TAG" = "nightly" ]; then
+              echo "::error::Invalid versioned release_tag '${INPUT_RELEASE_TAG}'. Provide a non-empty tag other than 'nightly'."
+              exit 1
+            fi
+            BASE_VERSION="${INPUT_RELEASE_TAG#[vV]}"
+          else
+            LATEST_TAG=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+            if [ -n "$LATEST_TAG" ]; then
+              BASE_VERSION="${LATEST_TAG#[vV]}"
+            else
+              BASE_VERSION=$(sed -n 's/^[[:space:]]*#define INSUTIL_VERSION_NUM[[:space:]]*"\([^"]*\)".*/\1/p' source/src/ins_utilities.cpp)
+            fi
+          fi
+
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::Failed to resolve base version from Git tags or source/src/ins_utilities.cpp"
+            exit 1
+          fi
+
+          VERSION_SUFFIX=""
+          if [ "$MODE" = "nightly" ]; then
+            VERSION_SUFFIX="-nightly+${HEAD_SHA:0:7}"
+          fi
+
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "release_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "version_suffix=${VERSION_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "Resolved build version: ${BASE_VERSION}${VERSION_SUFFIX} (${BUILD_TIME})"
+
+  # ============================================================================
+  # 2. Build Windows (x86) -> .zip
   # ============================================================================
   build-windows:
     name: Build Windows (x86)
+    needs: [check-changes]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' }}
     runs-on: windows-latest
 
     steps:
       - name: Checkout InsUtilities Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout HL2SDK (Episode 1)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: alliedmodders/hl2sdk
           ref: episode1
@@ -45,10 +158,16 @@ jobs:
         shell: pwsh
         env:
           HL2SDK: ${{ github.workspace }}\hl2sdk
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_NUM: ${{ needs.check-changes.outputs.base_version }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
           .\compile_msvc.bat
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "ins_utilities.dll")) {
+            throw "Windows build failed (exit code: $LASTEXITCODE)"
+          }
 
-      - name: Prepare Windows Package
+      - name: Prepare Windows Package (.zip)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "pkg_win/addons" -Force | Out-Null
@@ -57,7 +176,6 @@ jobs:
           Copy-Item -Path "README.md" -Destination "pkg_win/"
           Copy-Item -Path "LICENSE" -Destination "pkg_win/"
 
-          # Create .zip package for Windows
           Compress-Archive -Path "pkg_win/*" -DestinationPath "ins_utilities-windows-x86.zip" -Force
 
       - name: Upload Windows Package Artifact
@@ -67,32 +185,54 @@ jobs:
           path: ins_utilities-windows-x86.zip
 
   # ============================================================================
-  # 2. Build Linux (i486) -> .tar.gz
+  # 3. Build Linux (i486) -> .tar.gz (debian:bullseye / GLIBC 2.31)
   # ============================================================================
   build-linux:
     name: Build Linux (i486)
-    runs-on: ubuntu-latest
+    needs: [check-changes]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' }}
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout InsUtilities Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout HL2SDK (Episode 1)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: alliedmodders/hl2sdk
           ref: episode1
           path: hl2sdk
 
-      - name: Install 32-bit Multilib Dependencies
+      - name: Build ins_utilities_i486.so (debian:bullseye)
+        env:
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_NUM: ${{ needs.check-changes.outputs.base_version }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e BUILD_TIME="$BUILD_TIME" \
+            -e VERSION_NUM="$VERSION_NUM" \
+            -e VERSION_SUFFIX="$VERSION_SUFFIX" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            debian:bullseye bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              dpkg --add-architecture i386
+              printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
+              rm -f /etc/apt/sources.list.d/*
+              apt-get -o Acquire::Check-Valid-Until=false update
+              apt-get install -y --no-install-recommends make gcc-multilib g++-multilib
 
-      - name: Build ins_utilities_i486.so
-        run: |
-          make -C linux SDK="${{ github.workspace }}/hl2sdk"
+              make -C linux SDK=/work/hl2sdk BUILD_TIME="$BUILD_TIME" VERSION_NUM="$VERSION_NUM" VERSION_SUFFIX="$VERSION_SUFFIX"
+
+              echo "=== GLIBC symbol requirements ==="
+              (readelf --dyn-syms -W ins_utilities_i486.so | grep -oE "GLIBC_[0-9.]+" | sort -Vu) || true
+
+              chown -R "$HOST_UID:$HOST_GID" ins_utilities_i486.so linux/build
+            '
 
       - name: Prepare Linux Package (.tar.gz)
         run: |
@@ -102,7 +242,6 @@ jobs:
           cp README.md pkg_linux/
           cp LICENSE pkg_linux/
 
-          # Create .tar.gz package for Linux
           tar -czf ins_utilities-linux-i486.tar.gz -C pkg_linux .
 
       - name: Upload Linux Package Artifact
@@ -112,70 +251,213 @@ jobs:
           path: ins_utilities-linux-i486.tar.gz
 
   # ============================================================================
-  # 3. Optional Release Publisher
+  # 4. Publish Rolling Nightly or Versioned GitHub Release
   # ============================================================================
   publish-release:
     name: Publish Release
-    needs: [build-windows, build-linux]
-    if: ${{ inputs.create_release == true && inputs.release_tag != '' }}
+    needs: [check-changes, build-windows, build-linux]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' && needs.check-changes.outputs.release_mode != 'none' }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout Repository (Full History & Tags)
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      # softprops/action-gh-release creates LIGHTWEIGHT tags, which do not carry a
-      # tagger or date. This repo's earlier release tags are annotated, so build the
-      # annotated tag here FIRST and let the release step below reuse that ref
-      # instead of creating a lightweight one of its own.
-      - name: Create Annotated Tag
-        env:
-          TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ github.sha }}
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          existing=$(git ls-remote --tags origin "refs/tags/${TAG}")
-          if [ -n "$existing" ]; then
-            # An annotated tag has a peeled "^{}" line; a lightweight tag does not.
-            peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}")
-            if [ -n "$peeled" ]; then
-              echo "Tag ${TAG} already exists and is annotated; leaving it untouched."
-            else
-              echo "::warning::Tag ${TAG} already exists but is LIGHTWEIGHT, not annotated. Leaving it as-is; delete the tag and re-run to replace it with an annotated one."
-            fi
-          else
-            git tag -a "${TAG}" "${TARGET}" -m "${TAG}"
-            git push origin "refs/tags/${TAG}"
-            echo "Created annotated tag ${TAG} at ${TARGET}."
-          fi
-      - name: Download Windows Artifacts
+      - name: Download Windows Artifact
         uses: actions/download-artifact@v4
         with:
           name: ins_utilities-windows-x86-package
           path: release_assets
 
-      - name: Download Linux Artifacts
+      - name: Download Linux Artifact
         uses: actions/download-artifact@v4
         with:
           name: ins_utilities-linux-i486-package
           path: release_assets
 
-      - name: Create GitHub Release
+      # softprops/action-gh-release creates LIGHTWEIGHT tags, which do not carry a
+      # tagger or date. Creating/updating the annotated tag here FIRST ensures every
+      # release tag (including rolling `nightly`) stays annotated.
+      - name: Prepare Annotated Tag & Release Notes
+        id: release_meta
+        env:
+          RELEASE_MODE: ${{ needs.check-changes.outputs.release_mode }}
+          PREV_NIGHTLY_SHA: ${{ needs.check-changes.outputs.prev_nightly_sha }}
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          BASE_VERSION: ${{ needs.check-changes.outputs.base_version }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.is_prerelease }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          TARGET: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          SHORT_SHA="${TARGET:0:7}"
+
+          if [ "$RELEASE_MODE" = "nightly" ]; then
+            TAG="nightly"
+            TITLE="${BASE_VERSION}${VERSION_SUFFIX} (${BUILD_TIME})"
+            PRERELEASE="true"
+            MAKE_LATEST="false"
+
+            # Force-update rolling annotated tag to current HEAD
+            git tag -fa "${TAG}" "${TARGET}" -m "${TITLE}"
+            git push --force origin "refs/tags/${TAG}"
+            echo "Updated annotated tag ${TAG} -> ${TARGET} (${TITLE})."
+          else
+            TAG="${INPUT_TAG}"
+            if [ -z "$TAG" ] || [ "$TAG" = "nightly" ]; then
+              echo "::error::Invalid versioned release_tag '${TAG}'. Provide a non-empty tag other than 'nightly'."
+              exit 1
+            fi
+
+            TITLE="${TAG}"
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              PRERELEASE="true"
+              MAKE_LATEST="false"
+            else
+              PRERELEASE="false"
+              MAKE_LATEST="true"
+            fi
+
+            # Create annotated tag before action-gh-release so tags stay annotated
+            existing=$(git ls-remote --tags origin "refs/tags/${TAG}")
+            if [ -n "$existing" ]; then
+              peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}")
+              if [ -n "$peeled" ]; then
+                echo "Tag ${TAG} already exists and is annotated; leaving it untouched."
+              else
+                echo "::warning::Tag ${TAG} already exists but is LIGHTWEIGHT, not annotated. Leaving it as-is; delete the tag and re-run to replace it with an annotated one."
+              fi
+            else
+              git tag -a "${TAG}" "${TARGET}" -m "${TAG}"
+              git push origin "refs/tags/${TAG}"
+              echo "Created annotated tag ${TAG} at ${TARGET}."
+            fi
+          fi
+
+          # Generate release_body.md from semantic commits (unless overridden)
+          python3 - <<'PYEOF'
+          import os, re, subprocess
+
+          mode = os.environ["RELEASE_MODE"]
+          prev_nightly = os.environ.get("PREV_NIGHTLY_SHA", "").strip()
+          build_time = os.environ["BUILD_TIME"].strip()
+          base_version = os.environ["BASE_VERSION"].strip()
+          version_suffix = os.environ.get("VERSION_SUFFIX", "").strip()
+          tag = "nightly" if mode == "nightly" else os.environ.get("INPUT_TAG", "").strip()
+          custom_notes = os.environ.get("INPUT_NOTES", "").strip()
+          target = os.environ["TARGET"]
+          short_sha = target[:7]
+          repo = os.environ["REPO"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          nightly_label = f"{base_version}{version_suffix} ({build_time})"
+
+          if mode == "versioned" and custom_notes:
+              body = custom_notes + "\n"
+          else:
+              prev_ref = ""
+              if mode == "nightly":
+                  if prev_nightly and prev_nightly != target:
+                      prev_ref = prev_nightly
+              else:
+                  tags = [t for t in git("tag", "--sort=-creatordate").splitlines() if t and t != "nightly" and t != tag]
+                  if tags:
+                      prev_ref = tags[0]
+
+              rev_range = f"{prev_ref}..{target}" if prev_ref else target
+              log_args = ["log", "--no-merges", "--pretty=format:%h%x09%s"]
+              if not prev_ref and mode == "nightly":
+                  log_args.extend(["-n", "20"])
+              log_args.append(rev_range)
+              raw = git(*log_args)
+              entries = [line.split("\t", 1) for line in raw.splitlines() if "\t" in line]
+
+              sections = {
+                  "Features": [],
+                  "Bug Fixes": [],
+                  "Performance & Refactoring": [],
+                  "Other Changes": [],
+              }
+              prefix_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+              for h, subj in entries:
+                  m = prefix_re.match(subj)
+                  if m:
+                      kind = m.group(1).lower()
+                      scope = m.group(2)
+                      desc = m.group(4)
+                      prefix = f"**{scope}:** " if scope else ""
+                      bullet = f"- {prefix}{desc} (`{h}`)"
+                      if kind == "feat":
+                          sections["Features"].append(bullet)
+                      elif kind == "fix":
+                          sections["Bug Fixes"].append(bullet)
+                      elif kind in ("perf", "refactor"):
+                          sections["Performance & Refactoring"].append(bullet)
+                      else:
+                          sections["Other Changes"].append(bullet)
+                  else:
+                      sections["Other Changes"].append(f"- {subj} (`{h}`)")
+
+              lines = []
+              if mode == "nightly":
+                  lines.append(f"Automated nightly build `{nightly_label}` from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
+                  lines.append("")
+                  if prev_ref:
+                      lines.append(f"### Changes Since Previous Nightly (`{prev_ref[:7]}`)")
+                  else:
+                      lines.append("### Recent Commits")
+              else:
+                  lines.append(f"### What's Changed in {tag}")
+
+              lines.append("")
+              any_items = False
+              for heading, items in sections.items():
+                  if items:
+                      any_items = True
+                      lines.append(f"#### {heading}")
+                      lines.extend(items)
+                      lines.append("")
+              if not any_items:
+                  lines.append(f"- Rebuilt from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
+                  lines.append("")
+
+              if prev_ref:
+                  prev_label = prev_ref[:7] if mode == "nightly" else prev_ref
+                  lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_label}...{short_sha if mode == 'nightly' else tag}")
+
+              body = "\n".join(lines).rstrip() + "\n"
+
+          with open("release_body.md", "w", encoding="utf-8") as f:
+              f.write(body)
+          print("--- Generated release_body.md ---")
+          print(body)
+          PYEOF
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag }}
-          name: ${{ inputs.release_tag }}
-          make_latest: true
-          body: |
-            ### What's New in v0.5.12:
-            * **Player Death Logging Crash Fix (Linux):** The server could crash with an access violation while logging a `player_death` event. The plugin now guards the string copy that faulted on a NULL pointer and substitutes an empty string, so the round continues normally. A new `fix_strncpy_null` setting (default `1`) turns the guard off if you ever need the unmodified behavior.
-            * **Sudden Death Failsafe - Mode Check Fixed:** The failsafe now only reads the round-extension flag while the game is actually in its round-running mode. Previously it read a mode slot that is not a running-mode object, so the value it inspected was not meaningful.
-            * **Weapon Swap - Owner Detection Hardened:** The weapon swap feature now reads a weapon's owner field from the game's live data instead of trusting a fixed memory offset, so "dropped vs. held" is resolved reliably.
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.title }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
+          body_path: release_body.md
           files: |
             release_assets/ins_utilities-windows-x86.zip
             release_assets/ins_utilities-linux-i486.tar.gz
