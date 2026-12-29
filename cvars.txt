@@ -38,4 +38,6 @@ ins_util set weapon_swap_range        "100" // maximum distance in Source units 
 
 ins_util set fix_strncpy_null         "1" // guard V_strncpy against a NULL source (prevents the GetNetworkIDString crash); 1=on, 0=off
 ins_util set voice_fix                "1" // clamp CLC/SVC_VoiceData length to the engine's 4096-byte voice buffer (fixes the remote stack overflow RCE); 1=on, 0=off
+ins_util set voice_fix_action         "2" // action when voice_fix clamps an oversized voice packet: 0=clamp/log only, 1=kick, 2=ban (SourceBans++/SourceMod or native fallback)
+ins_util set voice_fix_ban_time       "0" // ban duration in minutes when voice_fix_action is 2 (0=permanent)
 ins_util set vehicle_exit_fix         "1" // restore the vehicle per-frame dispatch IMIC omits and clear the stuck entry/exit animation flags that block driver exit; 1=on, 0=off

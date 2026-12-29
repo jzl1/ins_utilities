@@ -263,6 +263,8 @@ CfgVar ins_weapon_swap_range("weapon_swap_range", "100", "Maximum distance in So
 CfgVar ins_door_smoothness("door_smoothness", "1", "Maximize door opening/closing animation smoothness: 1=on, 0=off");
 CfgVar ins_fix_strncpy_null("fix_strncpy_null", "1", "Guard V_strncpy against a NULL source (prevents the GetNetworkIDString crash); 1=on, 0=off");
 CfgVar ins_voice_fix("voice_fix", "1", "Clamp CLC/SVC_VoiceData length to the engine's 4096-byte voice buffer (fixes the remote stack overflow RCE); 1=on, 0=off");
+CfgVar ins_voice_fix_action("voice_fix_action", "2", "Action when voice_fix clamps an oversized voice packet: 0=clamp/log only, 1=kick, 2=ban (SourceBans++/SourceMod or native fallback)");
+CfgVar ins_voice_fix_ban_time("voice_fix_ban_time", "0", "Ban duration in minutes when voice_fix_action is 2 (0=permanent)");
 CfgVar ins_vehicle_exit_fix("vehicle_exit_fix", "1", "Restore the vehicle per-frame dispatch IMIC omits and clear the stuck entry/exit animation flags that block driver exit; 1=on, 0=off");
 
 int FindSendPropOffset(SendTable *pTable, const char *pPropName);
@@ -2198,6 +2200,7 @@ public:
         s_flNextReinforcementResolve = 0.0f;
         ResetSuddenDeathTimer();
         ResetIdleTimer();
+        VoiceFixResetDedupe();
         if (pMapName)
         {
             strncpy(s_szCurrentMap, pMapName, sizeof(s_szCurrentMap) - 1);
@@ -2226,6 +2229,10 @@ public:
     
     virtual void GameFrame(bool simulating)
     {
+        VoiceFixUpdate(ins_voice_fix.GetBool(),
+                       ins_voice_fix_action.GetInt(),
+                       ins_voice_fix_ban_time.GetInt(),
+                       engine, g_pCVar);
         UpdateIdleFailsafe();
         UpdateDoorProximityOpen();
         UpdateDoorSmoothness();
@@ -2262,7 +2269,6 @@ public:
 
             UpdateRpgLaunchSpeed();
             UpdateVStrncpyGuard();
-            VoiceFixUpdate(ins_voice_fix.GetBool());
 
             bool cleanWeapons = ins_cleanup_weapons.GetBool();
             bool cleanRagdolls = ins_cleanup_ragdolls.GetBool();
