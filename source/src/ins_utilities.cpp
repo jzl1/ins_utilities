@@ -21,6 +21,7 @@
 #include "linux_offsets.h"
 #include "voice_fix.h"
 #include "vehicle_exit_fix.h"
+#include "edict_guard.h"
 #include "variant_t.h"
 #include "engine/IEngineTrace.h"
 
@@ -245,10 +246,13 @@ IPlayerInfoManager          *playerinfomanager = 0;
 IEngineTrace                *enginetrace = 0;
 
 CfgVar ins_instant_respawn("instant_respawn", "0", "Toggle instant respawns (1=on, 0=off)");
-CfgVar ins_cleanup_weapons("cleanup_weapons", "0", "Automatically remove dropped weapons/items");
-CfgVar ins_cleanup_ragdolls("cleanup_ragdolls", "0", "Automatically remove server-side ragdolls");
-CfgVar ins_cleanup_blood("cleanup_blood", "0", "Automatically clear blood and bullet decals for all players");
-CfgVar ins_cleanup_interval("cleanup_interval", "10.0", "How often to clean the battlefield (seconds)");
+CfgVar ins_edict_guard("edict_guard", "1", "Hybrid LRU + high-watermark edict protection for ragdolls and dropped/orphaned weapons (1=on, 0=off)");
+CfgVar ins_edict_guard_max_ragdolls("edict_guard_max_ragdolls", "16", "Maximum simultaneous player/bot ragdolls before oldest are evicted");
+CfgVar ins_edict_guard_max_weapons("edict_guard_max_weapons", "20", "Maximum simultaneous dropped ground weapons before oldest are evicted");
+CfgVar ins_edict_guard_weapon_grace("edict_guard_weapon_grace", "5.0", "Minimum age (seconds) before a dropped ground weapon is evicted outside critical pressure");
+CfgVar ins_edict_guard_soft("edict_guard_soft", "1500", "Active edict soft watermark to begin progressive pressure eviction");
+CfgVar ins_edict_guard_hard("edict_guard_hard", "1750", "Active edict critical watermark for immediate uncapped eviction and classname census");
+CfgVar ins_clear_decals_interval("clear_decals_interval", "0", "Interval (seconds) to run r_cleardecals on human players for client FPS (0=off)");
 CfgVar ins_force_map_switch("force_map_switch", "0", "Forcefully switch to a random map from mapcycle.txt after X seconds");
 CfgVar ins_sudden_death_map_switch("sudden_death_map_switch", "0", "Force the next map after X seconds of actual sudden death");
 CfgVar ins_force_map_switch_idle("force_map_switch_idle", "0", "Force the next map after X seconds of empty server (0 players and 0 bots)");
@@ -274,6 +278,19 @@ static int s_offset_m_hOwner = INSUTIL_LINUX_M_H_WEAPON_OWNER;
 // Audited CBaseCombatWeapon::m_hOwner offset in Windows server.dll (SendTable DT_BaseCombatWeapon, 0x0454 / 1108 decimal).
 static int s_offset_m_hOwner = 0x0454;
 #endif
+int GetWeaponOwnerOffset() { return s_offset_m_hOwner; }
+
+static EdictGuardConfig BuildEdictGuardConfig()
+{
+    EdictGuardConfig cfg;
+    cfg.enabled       = ins_edict_guard.GetBool();
+    cfg.maxRagdolls   = ins_edict_guard_max_ragdolls.GetInt();
+    cfg.maxWeapons    = ins_edict_guard_max_weapons.GetInt();
+    cfg.weaponGrace   = ins_edict_guard_weapon_grace.GetFloat();
+    cfg.softWatermark = ins_edict_guard_soft.GetInt();
+    cfg.hardWatermark = ins_edict_guard_hard.GetInt();
+    return cfg;
+}
 static int s_offset_m_CollisionGroup = -1;
 static int s_offset_m_flSimulationTime = -1;
 static int s_offset_m_flAnimTime = -1;
@@ -586,7 +603,7 @@ void ApplyKeepDoorsOpen()
     }
     s_bDoorsUpdated = true;
 }
-static bool FireEntityInput(CBaseEntity *pEnt, const char *szInput, CBaseEntity *pActivator, CBaseEntity *pCaller, variant_t val)
+bool FireEntityInput(CBaseEntity *pEnt, const char *szInput, CBaseEntity *pActivator, CBaseEntity *pCaller, variant_t val)
 {
     if (!pEnt) return false;
 #ifdef _LINUX
@@ -1134,7 +1151,8 @@ void UpdateWeaponDropAndSwap()
     }
 }
 
-static float s_flLastCleanupTime = 0.0f;
+static float s_flLastDoorKeepTime = 0.0f;
+static float s_flLastDecalClearTime = 0.0f;
 static float s_flMapStartTime = 0.0f;
 static float s_rpgInternalLaunchSpeed = 3000.0f;
 static float s_rpgInternalThrust = 1000.0f;
@@ -1542,6 +1560,7 @@ void Cmd_InsUtil()
         Msg("  ins_util list           list all settings\n");
         Msg("  ins_util set <name> <v> change a setting\n");
         Msg("  ins_util get <name>     show one setting\n");
+        Msg("  ins_util edicts         show live edict usage and top classnames\n");
         Msg("  ins_util version        show plugin version\n");
         Msg("  ins_util version_raw    show raw plugin version string\n");
         return;
@@ -1569,6 +1588,11 @@ void Cmd_InsUtil()
     if (!_stricmp(sub, "version_raw"))
     {
         Msg("%s\n", INSUTIL_VERSION);
+        return;
+    }
+    if (!_stricmp(sub, "edicts"))
+    {
+        EdictGuardPrintStatus(BuildEdictGuardConfig());
         return;
     }
     if (!_stricmp(sub, "vehicle_exit_status"))
@@ -2190,7 +2214,9 @@ public:
     virtual void LevelInit(char const *pMapName) 
     {
         for (int i = 0; i < 65; i++) s_flPlayerDieTime[i] = 0.0f;
-        s_flLastCleanupTime = 0.0f;
+        s_flLastDoorKeepTime = 0.0f;
+        s_flLastDecalClearTime = 0.0f;
+        EdictGuardReset();
         s_flMapStartTime = 0.0f;
         s_flLastProximityCheckTime = 0.0f;
         memset(s_doorCooldown, 0, sizeof(s_doorCooldown));
@@ -2270,151 +2296,31 @@ public:
             UpdateRpgLaunchSpeed();
             UpdateVStrncpyGuard();
 
-            bool cleanWeapons = ins_cleanup_weapons.GetBool();
-            bool cleanRagdolls = ins_cleanup_ragdolls.GetBool();
-            bool cleanBlood = ins_cleanup_blood.GetBool();
-            bool keepDoors = ins_keep_doors_open.GetBool();
-            
-            if ((cleanWeapons || cleanRagdolls || cleanBlood || keepDoors) && gpGlobals->curtime - s_flLastCleanupTime >= ins_cleanup_interval.GetFloat())
+            if (ins_keep_doors_open.GetBool() && (gpGlobals->curtime - s_flLastDoorKeepTime) >= 10.0f)
             {
-                s_flLastCleanupTime = gpGlobals->curtime;
-                
-                if (keepDoors)
+                s_flLastDoorKeepTime = gpGlobals->curtime;
+                ApplyKeepDoorsOpen();
+            }
+
+            float decalInterval = ins_clear_decals_interval.GetFloat();
+            if (decalInterval > 0.0f && (gpGlobals->curtime - s_flLastDecalClearTime) >= decalInterval)
+            {
+                s_flLastDecalClearTime = gpGlobals->curtime;
+                for (int i = 1; i <= gpGlobals->maxClients; i++)
                 {
-                    ApplyKeepDoorsOpen();
-                }
-
-                if (cleanBlood)
-                {
-                    for (int i = 1; i <= gpGlobals->maxClients; i++)
+                    edict_t *e = engine->PEntityOfEntIndex(i);
+                    if (e && !e->IsFree())
                     {
-                        edict_t *e = engine->PEntityOfEntIndex(i);
-                        if (e && !e->IsFree())
+                        IPlayerInfo *pInfo = playerinfomanager->GetPlayerInfo(e);
+                        if (pInfo && pInfo->IsConnected() && !pInfo->IsFakeClient())
                         {
-                            IPlayerInfo *pInfo = playerinfomanager->GetPlayerInfo(e);
-                            if (pInfo && pInfo->IsConnected() && !pInfo->IsFakeClient())
-                            {
-                                engine->ClientCommand(e, "r_cleardecals\n");
-                            }
+                            engine->ClientCommand(e, "r_cleardecals\n");
                         }
-                    }
-                }
-                
-                if (cleanWeapons || cleanRagdolls)
-                {
-                    int cleanedWeaponsCount = 0;
-                    int cleanedRagdollsCount = 0;
-                    int totalPool = engine->GetEntityCount();
-                    int activeCount = 0;
-                    int weaponCount = 0;
-                    int otherCount = 0;
-                    char sampleOther[128] = "";
-
-                    // Build lookup of weapons currently carried by living players/bots
-                    bool isCarriedByLivingPlayer[2048] = { false };
-                    if (cleanWeapons && playerinfomanager)
-                    {
-#ifdef _LINUX
-                        // Audited in Linux server_i486.so SendTable DT_BaseCombatCharacter:
-                        // 0x0A30 is m_flNextAttack (float), 0x0A38 is m_hMyWeapons (7 handles).
-                        int offset_mywep = 0x0A38;
-#else
-                        // Audited in Windows server.dll SendTable DT_BaseCombatCharacter:
-                        // 0x0A24 is m_hMyWeapons (7 handles).
-                        int offset_mywep = 0x0A24;
-#endif
-                        for (int client = 1; client <= gpGlobals->maxClients; client++)
-                        {
-                            edict_t *pe = engine->PEntityOfEntIndex(client);
-                            if (!pe || pe->IsFree()) continue;
-                            IPlayerInfo *info = playerinfomanager->GetPlayerInfo(pe);
-                            if (!info || !info->IsConnected() || info->IsDead()) continue;
-
-                            IServerUnknown *punk = pe->GetUnknown();
-                            if (!punk) continue;
-                            CBaseEntity *pPlayer = punk->GetBaseEntity();
-                            if (!pPlayer) continue;
-
-                            // INS:MIC player inventory holds up to 7 weapons (0x1C bytes).
-                            // Limit scan to 7 slots so we do not read adjacent member variables.
-                            for (int w = 0; w < 7; w++)
-                            {
-                                unsigned long hWpn = *(unsigned long *)((char *)pPlayer + offset_mywep + w * 4);
-                                int wpnIdx = hWpn & 0xFFF;
-                                if (wpnIdx > gpGlobals->maxClients && wpnIdx < 2048)
-                                {
-                                    isCarriedByLivingPlayer[wpnIdx] = true;
-                                }
-                            }
-                        }
-                    }
-
-                    for (int i = 1; i <= totalPool; i++)
-                    {
-                        edict_t *e = engine->PEntityOfEntIndex(i);
-                        if (!e || e->IsFree()) continue;
-                        activeCount++;
-
-                        const char *wcn = e->GetClassName();
-                        if (wcn && strncmp(wcn, "weapon_", 7) == 0)
-                            weaponCount++;
-                        else
-                        {
-                            otherCount++;
-                            if (!sampleOther[0] && i > gpGlobals->maxClients && wcn)
-                                strncpy(sampleOther, wcn, sizeof(sampleOther) - 1);
-                        }
-
-                        if (i <= gpGlobals->maxClients) continue;
-
-                        IServerUnknown *unk = e->GetUnknown();
-                        if (!unk) continue;
-                        IServerNetworkable *net = unk->GetNetworkable();
-                        if (!net) continue;
-                        ServerClass *sc = net->GetServerClass();
-                        if (!sc) continue;
-                        
-                        const char *cname = sc->GetName();
-                        if (cleanRagdolls && strstr(cname, "Ragdoll"))
-                        {
-                            engine->RemoveEdict(e);
-                            cleanedRagdollsCount++;
-                            continue;
-                        }
-                        
-                        bool isWeapon = false;
-                        if (cleanWeapons)
-                        {
-                            if (wcn && strncmp(wcn, "weapon_", 7) == 0)
-                            {
-                                isWeapon = true;
-                            }
-                            else if (cname && (strncmp(cname, "CWeapon", 7) == 0 || strstr(cname, "Weapon") || strstr(cname, "Item")))
-                            {
-                                if (strcmp(cname, "CINSWeaponCache") != 0)
-                                    isWeapon = true;
-                            }
-                        }
-
-                        if (isWeapon)
-                        {
-                            if (!isCarriedByLivingPlayer[i])
-                            {
-                                engine->RemoveEdict(e);
-                                cleanedWeaponsCount++;
-                            }
-                        }
-                    }
-                    if (cleanedWeaponsCount > 0 || cleanedRagdollsCount > 0 || activeCount > 1000)
-                    {
-                        int currentActive = activeCount - cleanedWeaponsCount - cleanedRagdollsCount;
-                        int survivingWeapons = weaponCount - cleanedWeaponsCount;
-                        Msg("[ins_utilities] Battlefield sweep: removed %d dropped weapon(s), %d ragdoll(s) [Active: %d, Free: %d, HighWater: %d/2048] (Census: %d live wpns, %d other [%s])\n",
-                            cleanedWeaponsCount, cleanedRagdollsCount, currentActive, 2048 - currentActive, totalPool,
-                            survivingWeapons, otherCount, sampleOther);
                     }
                 }
             }
+
+            EdictGuardUpdate(BuildEdictGuardConfig());
 
             if (ins_instant_respawn.GetBool() && !ReinforcementOffsetsReady()
                 && gpGlobals->curtime >= s_flNextReinforcementResolve)

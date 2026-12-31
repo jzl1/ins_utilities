@@ -5,13 +5,16 @@ You can execute these commands in your server console or config file.
 Plugin cvars use:   ins_util set <name> <value>
 ================================================================================
 
-// =================== RESPAWN & CLEANUP ===================
+// =================== RESPAWN & EDICT GUARD ===================
 
 ins_util set instant_respawn          "0" // toggle instant respawns (1=on, 0=off)
-ins_util set cleanup_weapons          "0" // automatically remove dropped weapons/items
-ins_util set cleanup_ragdolls         "0" // automatically remove server-side ragdolls
-ins_util set cleanup_blood            "0" // automatically clear blood and bullet decals for all players
-ins_util set cleanup_interval         "10.0" // how often to clean the battlefield (seconds)
+ins_util set edict_guard              "1" // hybrid LRU + high-watermark edict protection for ragdolls and dropped/orphaned weapons (1=on, 0=off)
+ins_util set edict_guard_max_ragdolls "16" // maximum simultaneous player/bot ragdolls before oldest are evicted
+ins_util set edict_guard_max_weapons  "20" // maximum simultaneous dropped ground weapons before oldest are evicted
+ins_util set edict_guard_weapon_grace "5.0" // minimum age (seconds) before a dropped ground weapon is evicted outside critical pressure
+ins_util set edict_guard_soft         "1500" // active edict soft watermark to begin progressive pressure eviction
+ins_util set edict_guard_hard         "1750" // active edict critical watermark for immediate uncapped eviction and classname census
+ins_util set clear_decals_interval    "0" // interval (seconds) to run r_cleardecals on human players for client FPS (0=off)
 
 // =================== MAP ROTATION ===================
 

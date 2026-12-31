@@ -19,6 +19,7 @@ All settings are managed internally via the `ins_util` console command to avoid 
 | `ins_util list` | Display all available settings, cvars, and descriptions. |
 | `ins_util get <name>` | Check the current value of a setting. |
 | `ins_util set <name> <value>` | Modify any utility setting live during gameplay. |
+| `ins_util edicts` | Display live edict usage, tracked counts, eviction stats, and top classnames. |
 | `ins_util version` | Display plugin version and build timestamp. |
 
 See [cvars.txt](cvars.txt) for the full list of settings, their default values, and descriptions.
